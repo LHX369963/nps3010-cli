@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import random
 import statistics
 import sys
@@ -26,8 +27,8 @@ def emit(value: object) -> None:
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="nps3010", description="Control up to two NPS3010 bench power supplies")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    ap.add_argument("--port", action="append", help="serial port, repeat for two NPS3010 units")
-    ap.add_argument("--device", choices=("1", "2", "all"), help="required only when multiple units are attached")
+    ap.add_argument("-p", "--port", action="append", help="serial port, repeat for two NPS3010 units")
+    ap.add_argument("-d", "--device", choices=("1", "2", "all"), help="required only when multiple units are attached")
     ap.add_argument("--timeout", type=float, default=1.0, help="seconds per command attempt")
     ap.add_argument("--retries", type=int, default=10, help="retries for the slow isolated UART")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -41,11 +42,23 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("read-adc", help="read raw ADC codes and ADC pin voltages")
 
     setting = sub.add_parser("set", help="set calibrated voltage/current targets")
-    setting.add_argument("--voltage", type=float, help="target voltage in V (0..30)")
-    setting.add_argument("--current", type=float, help="current limit in A (0..10)")
+    setting.add_argument("-v", "--voltage", type=float, help="target voltage in V (0..30)")
+    setting.add_argument("-i", "--current", type=float, help="current limit in A (0..10)")
+    setting_out = setting.add_mutually_exclusive_group()
+    setting_out.add_argument("--on", action="store_true", help="enable output after setting targets")
+    setting_out.add_argument("--off", action="store_true", help="disable output after setting targets")
 
     output = sub.add_parser("output", help="enable or disable output")
     output.add_argument("state", choices=("on", "off"))
+
+    on_cmd = sub.add_parser("on", help="enable output (optionally set voltage/current first)")
+    on_cmd.add_argument("-v", "--voltage", type=float, help="target voltage in V (0..30)")
+    on_cmd.add_argument("-i", "--current", type=float, help="current limit in A (0..10)")
+    sub.add_parser("off", help="disable output")
+
+    cycle = sub.add_parser("cycle", help="power-cycle output (off, wait, on)")
+    cycle.add_argument("--wait", type=float, default=1.0, help="seconds to stay off (default: 1.0)")
+
     sub.add_parser("zero", help="force output off (setpoints are retained)")
 
     view = sub.add_parser("view", help="select front-panel display values")
@@ -81,7 +94,12 @@ def state_record(slot: int, port: str, state, sequence: int | None = None) -> di
 
 
 def connect_all(args: argparse.Namespace, stack: ExitStack) -> list[tuple[int, str, NPS3010]]:
-    selected = select_ports(args.port, args.device)
+    explicit = args.port
+    if not explicit:
+        env_ports = os.environ.get("NPS3010_PORT", "").strip()
+        if env_ports:
+            explicit = [p.strip() for p in env_ports.split(",") if p.strip()]
+    selected = select_ports(explicit, args.device, args.timeout, args.retries)
     result = []
     for slot, port in selected:
         transport = stack.enter_context(SerialTransport(port, args.timeout, args.retries))
@@ -226,9 +244,29 @@ def run(args: argparse.Namespace) -> int:
                 result = supply.read_adc().to_dict()
             elif args.command == "set":
                 supply.set_targets(args.voltage, args.current)
+                if args.on:
+                    supply.output(True)
+                elif args.off:
+                    supply.output(False)
                 continue
             elif args.command == "output":
                 supply.output(args.state == "on")
+                continue
+            elif args.command == "on":
+                if args.voltage is not None or args.current is not None:
+                    supply.set_targets(args.voltage, args.current)
+                supply.output(True)
+                continue
+            elif args.command == "off":
+                supply.output(False)
+                continue
+            elif args.command == "cycle":
+                if args.wait < 0:
+                    raise ProtocolError("cycle wait cannot be negative")
+                supply.output(False)
+                if args.wait > 0:
+                    time.sleep(args.wait)
+                supply.output(True)
                 continue
             elif args.command == "zero":
                 supply.zero()

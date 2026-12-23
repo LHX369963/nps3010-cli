@@ -9,6 +9,17 @@ from dataclasses import asdict, dataclass
 import serial
 from serial.tools import list_ports
 
+try:
+    import termios
+
+    _OPEN_ERRORS: tuple[type[BaseException], ...] = (
+        OSError,
+        serial.SerialException,
+        termios.error,
+    )
+except ImportError:
+    _OPEN_ERRORS = (OSError, serial.SerialException)
+
 from .errors import ProtocolError, TransportError
 from .protocol import (
     TELEMETRY_FRAME_SIZE,
@@ -22,6 +33,8 @@ from .protocol import (
 VID = 0x1A86
 PID = 0x7523
 MAX_DEVICES = 2
+PROBE_TIMEOUT = 0.45
+PROBE_RETRIES = 2
 
 
 @dataclass(frozen=True)
@@ -83,7 +96,7 @@ class SerialTransport:
                 exclusive=True,
             )
             self._serial.reset_input_buffer()
-        except (OSError, serial.SerialException) as exc:
+        except _OPEN_ERRORS as exc:
             self.close()
             raise TransportError(f"cannot open {self.port}: {exc}") from exc
         return self
@@ -220,11 +233,13 @@ def probe(port: str, timeout: float, retries: int) -> State:
 
 
 def discover(timeout: float, retries: int) -> list[dict]:
+    probe_timeout = min(timeout, PROBE_TIMEOUT)
+    probe_retries = min(retries, PROBE_RETRIES)
     found = []
     for slot, metadata in enumerate(serial_ports(), 1):
         item = {"slot": slot, **metadata.to_dict()}
         try:
-            item["state"] = probe(metadata.port, timeout, retries).to_dict()
+            item["state"] = probe(metadata.port, probe_timeout, probe_retries).to_dict()
             item["compatible"] = True
         except (TransportError, ProtocolError) as exc:
             item["compatible"] = False
@@ -233,17 +248,33 @@ def discover(timeout: float, retries: int) -> list[dict]:
     return found
 
 
-def select_ports(explicit: list[str] | None, device: str | None) -> list[tuple[int, str]]:
+def compatible_ports(timeout: float = PROBE_TIMEOUT, retries: int = PROBE_RETRIES) -> list[str]:
+    found: list[str] = []
+    for metadata in serial_ports():
+        try:
+            probe(metadata.port, timeout, retries)
+        except (TransportError, ProtocolError):
+            continue
+        found.append(metadata.port)
+    return found
+
+
+def select_ports(
+    explicit: list[str] | None,
+    device: str | None,
+    timeout: float = PROBE_TIMEOUT,
+    retries: int = PROBE_RETRIES,
+) -> list[tuple[int, str]]:
     if explicit:
         paths = list(dict.fromkeys(explicit))
     else:
-        paths = [item.port for item in serial_ports()]
+        paths = compatible_ports(min(timeout, PROBE_TIMEOUT), min(retries, PROBE_RETRIES))
     if len(paths) > MAX_DEVICES:
         raise TransportError(
-            f"{len(paths)} CH340/explicit ports found; this controller supports at most two"
+            f"{len(paths)} NPS3010/explicit ports found; this controller supports at most two"
         )
     if not paths:
-        raise TransportError("no CH340 serial port found; connect an NPS3010 or use --port")
+        raise TransportError("no NPS3010 serial port found; connect an NPS3010 or use --port")
     indexed = list(enumerate(paths, 1))
     if device is None:
         if len(indexed) == 1:
