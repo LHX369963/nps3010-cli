@@ -265,17 +265,27 @@ def select_ports(
     timeout: float = PROBE_TIMEOUT,
     retries: int = PROBE_RETRIES,
 ) -> list[tuple[int, str]]:
+    unavailable: dict[int, tuple[str, str]] = {}
     if explicit:
         paths = list(dict.fromkeys(explicit))
+        indexed = list(enumerate(paths, 1))
     else:
-        paths = compatible_ports(min(timeout, PROBE_TIMEOUT), min(retries, PROBE_RETRIES))
-    if len(paths) > MAX_DEVICES:
+        probe_timeout = min(timeout, PROBE_TIMEOUT)
+        probe_retries = min(retries, PROBE_RETRIES)
+        indexed = []
+        for slot, metadata in enumerate(serial_ports(), 1):
+            try:
+                probe(metadata.port, probe_timeout, probe_retries)
+            except (TransportError, ProtocolError) as exc:
+                unavailable[slot] = (metadata.port, str(exc))
+                continue
+            indexed.append((slot, metadata.port))
+    if len(indexed) > MAX_DEVICES:
         raise TransportError(
-            f"{len(paths)} NPS3010/explicit ports found; this controller supports at most two"
+            f"{len(indexed)} NPS3010/explicit ports found; this controller supports at most two"
         )
-    if not paths:
+    if not indexed:
         raise TransportError("no NPS3010 serial port found; connect an NPS3010 or use --port")
-    indexed = list(enumerate(paths, 1))
     if device is None:
         if len(indexed) == 1:
             return indexed
@@ -285,6 +295,10 @@ def select_ports(
     if device == "all":
         return indexed
     slot = int(device)
-    if slot > len(indexed):
+    by_slot = dict(indexed)
+    if slot not in by_slot:
+        if slot in unavailable:
+            port, reason = unavailable[slot]
+            raise TransportError(f"NPS3010 slot {slot} ({port}) is not responding: {reason}")
         raise TransportError(f"NPS3010 slot {slot} is not connected")
-    return [indexed[slot - 1]]
+    return [(slot, by_slot[slot])]
